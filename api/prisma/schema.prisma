@@ -228,6 +228,25 @@ model Donation {
   @@index([userId], map: "userId_1")
 }
 
+// New Donations collection — single source of truth for all donation data (Phase 1+)
+model DonationRecord {
+  id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId         String?  @db.ObjectId
+  provider       String   // "stripe" | "paypal"
+  customerId     String   // Stripe cus_xxx or PayPal subscription ID
+  subscriptionId String?  // Provider subscription ID (Stripe sub_xxx)
+  amount         Int      @db.Int
+  duration       String   // e.g. "month"
+  email          String
+  status         String   @default("pending") // "pending" | "active" | "cancelled" | "expired"
+  source         String   @default("") // populated later to track donation origin
+  createdAt      DateTime @default(now()) @db.Date
+  updatedAt      DateTime @updatedAt @db.Date
+
+  @@index([customerId], map: "donationRecord_customerId_1")
+  @@index([userId], map: "donationRecord_userId_1")
+}
+
 model UserToken {
   id      String   @id @map("_id")
   created DateTime @db.Date
