@@ -14,7 +14,7 @@ import envData from '../../../config/env.json';
 import { userSelector, signInLoadingSelector } from '../../redux/selectors';
 import { LocalStorageThemes } from '../../redux/types';
 import type { User } from '../../redux/prop-types';
-import { DonationApprovalData, PostPayment } from './types';
+import { PostPayment, PayPalApprovalData } from './types';
 import PayPalButtonScriptLoader from './paypal-button-script-loader';
 
 type PaypalButtonProps = {
@@ -139,10 +139,10 @@ class PaypalButton extends Component<PaypalButtonProps, PaypalButtonState> {
           isMinimalForm={isMinimalForm}
           isPaypalLoading={isPaypalLoading}
           isSubscription={isSubscription}
-          onApprove={(data: DonationApprovalData) => {
+          onApprove={(data: PayPalApprovalData) => {
             this.props.postPayment({
               paymentProvider: PaymentProvider.Paypal,
-              data
+              subscriptionId: data.subscriptionID
             });
           }}
           onCancel={() => {

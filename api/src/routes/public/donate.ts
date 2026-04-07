@@ -1,14 +1,45 @@
 import { type FastifyPluginCallbackTypebox } from '@fastify/type-provider-typebox';
 import Stripe from 'stripe';
 
-import { STRIPE_SECRET_KEY } from '../../utils/env.js';
+import {
+  STRIPE_SECRET_KEY,
+  PAYPAL_CLIENT_ID,
+  PAYPAL_CLIENT_SECRET,
+  DEPLOYMENT_ENV
+} from '../../utils/env.js';
 import {
   donationSubscriptionConfig,
-  allStripeProductIdsArray
+  allStripeProductIdsArray,
+  paypalConfigTypes
 } from '@freecodecamp/shared/config/donation-settings';
+import type { DonationAmount } from '@freecodecamp/shared/config/donation-settings';
 import * as schemas from '../../schemas.js';
 import { inLastFiveMinutes } from '../../utils/validate-donation.js';
 import { findOrCreateUser } from '../helpers/auth-helpers.js';
+
+const PAYPAL_BASE_URL =
+  DEPLOYMENT_ENV === 'production'
+    ? 'https://api.paypal.com'
+    : 'https://api.sandbox.paypal.com';
+
+async function getPayPalAccessToken(): Promise<string> {
+  const credentials = Buffer.from(
+    `${PAYPAL_CLIENT_ID}:${PAYPAL_CLIENT_SECRET}`
+  ).toString('base64');
+  const res = await fetch(`${PAYPAL_BASE_URL}/v1/oauth2/token`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${credentials}`,
+      'Content-Type': 'application/x-www-form-urlencoded'
+    },
+    body: 'grant_type=client_credentials'
+  });
+  if (!res.ok) {
+    throw new Error(`PayPal token request failed with status ${res.status}`);
+  }
+  const data = (await res.json()) as { access_token: string };
+  return data.access_token;
+}
 
 /**
  * Plugin for public donation endpoints.
@@ -190,6 +221,125 @@ export const chargeStripeRoute: FastifyPluginCallbackTypebox = (
         return {
           error: 'Donation failed due to a server error.'
         } as const;
+      }
+    }
+  );
+
+  // POST /donate/confirm-paypal-subscription
+  // Called from the client's onApprove callback after the user approves in the PayPal popup.
+  // Validates the subscription with PayPal, finds or creates a freeCodeCamp user from the
+  // subscriber email, writes a pending DonationRecord, and flips isDonating for backward
+  // compatibility with existing logic.
+  fastify.post(
+    '/donate/confirm-paypal-subscription',
+    { schema: schemas.confirmPaypalSubscription },
+    async (req, reply) => {
+      const { subscriptionId, amount, duration } = req.body;
+      const log = fastify.log.child({ req, subscriptionId, amount, duration });
+      log.debug('Confirming PayPal subscription');
+
+      if (!donationSubscriptionConfig.plans[duration].includes(amount)) {
+        void reply.code(400);
+        return {
+          error: 'The donation form had invalid values for this submission.'
+        };
+      }
+
+      try {
+        if (!PAYPAL_CLIENT_ID || !PAYPAL_CLIENT_SECRET) {
+          throw new Error('PayPal credentials are not configured');
+        }
+
+        const accessToken = await getPayPalAccessToken();
+
+        const subRes = await fetch(
+          `${PAYPAL_BASE_URL}/v1/billing/subscriptions/${subscriptionId}`,
+          { headers: { Authorization: `Bearer ${accessToken}` } }
+        );
+
+        if (!subRes.ok) {
+          throw new Error(
+            `PayPal subscription retrieval failed with status ${subRes.status}`
+          );
+        }
+
+        const subscription = (await subRes.json()) as {
+          id: string;
+          status: string;
+          plan_id: string;
+          subscriber: { email_address: string };
+        };
+
+        const validStatuses = ['APPROVAL_PENDING', 'APPROVED', 'ACTIVE'];
+        if (!validStatuses.includes(subscription.status)) {
+          log.warn(
+            { status: subscription.status },
+            'PayPal subscription has invalid status'
+          );
+          void reply.code(400);
+          return {
+            error: `PayPal subscription has unexpected status: ${subscription.status}`
+          };
+        }
+
+        const env = DEPLOYMENT_ENV === 'production' ? 'production' : 'staging';
+        const expectedPlanId =
+          paypalConfigTypes[env].month[amount as DonationAmount]?.planId;
+
+        if (!expectedPlanId || subscription.plan_id !== expectedPlanId) {
+          log.warn(
+            { planId: subscription.plan_id, expectedPlanId },
+            'PayPal plan ID does not match expected value'
+          );
+          void reply.code(400);
+          return { error: 'PayPal subscription plan does not match.' };
+        }
+
+        const email = subscription.subscriber.email_address;
+
+        // If the request carries a valid session cookie, use the signed-in user
+        // directly. Otherwise find or create one from the PayPal subscriber email.
+        await fastify.authorize(req, reply);
+        const user = req.user
+          ? { id: req.user.id }
+          : await findOrCreateUser(fastify, email);
+        log.debug(
+          { userId: user.id, fromSession: !!req.user },
+          'Resolved user'
+        );
+
+        await fastify.prisma.donationRecord.create({
+          data: {
+            userId: user.id,
+            provider: 'paypal',
+            customerId: subscriptionId,
+            subscriptionId,
+            amount,
+            duration,
+            email,
+            status: 'pending',
+            source: ''
+          }
+        });
+
+        await fastify.prisma.user.update({
+          where: { id: user.id },
+          data: { isDonating: true }
+        });
+
+        log.info(
+          { subscriptionId, userId: user.id },
+          'Created pending PayPal DonationRecord and set isDonating'
+        );
+
+        return reply.send({ subscriptionId });
+      } catch (error) {
+        log.error(error, 'Failed to confirm PayPal subscription');
+        fastify.Sentry.captureException(error);
+        void reply.code(500);
+        return reply.send({
+          error: 'Donation failed due to a server error.'
+        });
       }
     }
   );

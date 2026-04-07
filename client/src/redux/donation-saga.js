@@ -11,6 +11,7 @@ import {
 import callGA from '../analytics/call-ga';
 import {
   addDonation,
+  confirmPaypalSubscription,
   postChargeStripe,
   postChargeStripeCard,
   updateStripeCard
@@ -115,11 +116,13 @@ export function* postChargeSaga({
         yield call(addDonation, { amount, duration });
       }
     } else if (paymentProvider === PaymentProvider.Paypal) {
-      // If the user is signed in and the payment goes through call api
-      // look into skip add donation
-      // what to do with "data" that comes through
-
-      if (isSignedIn) yield call(addDonation, { amount, duration });
+      const { subscriptionId } = payload;
+      if (!subscriptionId) throw new Error('PayPal subscriptionId is missing');
+      yield call(confirmPaypalSubscription, {
+        subscriptionId,
+        amount,
+        duration
+      });
     }
     if (
       [
