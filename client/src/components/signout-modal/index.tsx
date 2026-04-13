@@ -61,7 +61,9 @@ function SignoutModal(props: SignoutModalProps): JSX.Element {
       method: 'GET',
       credentials: 'include'
     })
-      .then(redirect)
+      .then(() => {
+        redirect();
+      })
       .catch(redirect);
   };
 
